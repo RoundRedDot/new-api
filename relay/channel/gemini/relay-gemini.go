@@ -417,8 +417,8 @@ func isGeminiDownstreamStop(c *gin.Context, info *relaycommon.RelayInfo) bool {
 // output is also returned as an error: OpenAI chat clients treat
 // finish_reason=content_filter as a final, non-retryable answer, while these
 // Gemini stops are sporadic and a retry of the same request usually succeeds.
-// rawFrame is logged only in that case, when it contains no generated content.
-func geminiOpenAIChatFinishError(c *gin.Context, response *dto.GeminiChatResponse, stream bool, nothingSent bool, rawFrame string) *types.NewAPIError {
+// Such a stop counts as a business rejection, not a channel health failure.
+func geminiOpenAIChatFinishError(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse, stream bool) *types.NewAPIError {
 	for i := range response.Candidates {
 		candidate := &response.Candidates[i]
 		if candidate.FinishReason == nil {
@@ -435,26 +435,21 @@ func geminiOpenAIChatFinishError(c *gin.Context, response *dto.GeminiChatRespons
 			continue
 		case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
 			"IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION":
-			hasOutput := false
-			for _, part := range candidate.Content.Parts {
-				if part.Thought {
-					continue
-				}
-				if part.Text != "" || part.FunctionCall != nil || part.InlineData != nil || part.FileData != nil ||
-					part.ExecutableCode != nil || part.CodeExecutionResult != nil {
-					hasOutput = true
-					break
-				}
-			}
-			if !nothingSent || hasOutput {
+			hasOutput := slices.ContainsFunc(candidate.Content.Parts, func(part dto.GeminiPart) bool {
+				return !part.Thought && (part.Text != "" || part.FunctionCall != nil || part.InlineData != nil ||
+					part.FileData != nil || part.ExecutableCode != nil || part.CodeExecutionResult != nil)
+			})
+			if info.SendResponseCount > 0 || hasOutput {
 				logger.LogWarn(c, common.LogText("Gemini candidate ended with finishReason=%s after output; passed through as content_filter", reason))
 				continue
 			}
-			if len(rawFrame) > 4096 {
-				rawFrame = rawFrame[:4096] + "...(truncated)"
+			ratings := make([]string, 0, len(candidate.SafetyRatings))
+			for _, rating := range candidate.SafetyRatings {
+				ratings = append(ratings, rating.Category+"="+rating.Probability)
 			}
+			info.PerformanceBusinessRejection = true
 			common.SetContextKey(c, constant.ContextKeyAdminRejectReason, "gemini_finish_reason="+reason)
-			logger.LogWarn(c, common.LogText("Gemini candidate stopped before any output: finishReason=%s raw=%s", reason, rawFrame))
+			logger.LogWarn(c, common.LogText("Gemini candidate stopped before any output: finishReason=%s safetyRatings=%s", reason, strings.Join(ratings, ",")))
 			message := i18n.T(c, i18n.MsgRelayGeminiEmptyFilteredResponse, map[string]any{"Reason": strconv.Quote(reason)})
 			return types.NewOpenAIError(errors.New(message), types.ErrorCodeBadResponse, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
 		}
@@ -475,7 +470,7 @@ func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *
 	var finishErr *types.NewAPIError
 	usage, err := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
 		if info.RelayFormat == types.RelayFormatOpenAI && info.RelayMode == relayconstant.RelayModeChatCompletions {
-			finishErr = geminiOpenAIChatFinishError(c, geminiResponse, true, info.SendResponseCount == 0, data)
+			finishErr = geminiOpenAIChatFinishError(c, info, geminiResponse, true)
 			if finishErr != nil {
 				info.StreamStatus.MarkFailed(string(finishErr.GetErrorCode()), string(finishErr.GetErrorType()), finishErr.StatusCode)
 				return false
@@ -638,7 +633,7 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 	}
 	usage := buildUsageFromGeminiResponse(c, info, &geminiResponse)
 	if info.RelayFormat == types.RelayFormatOpenAI && info.RelayMode == relayconstant.RelayModeChatCompletions {
-		if finishErr := geminiOpenAIChatFinishError(c, &geminiResponse, false, true, string(responseBody)); finishErr != nil {
+		if finishErr := geminiOpenAIChatFinishError(c, info, &geminiResponse, false); finishErr != nil {
 			return &usage, finishErr
 		}
 	}
